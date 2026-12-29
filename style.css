@@ -59,6 +59,7 @@ main > * + * { margin-top: 1.75rem; }
 .board { background: var(--mask); color: var(--on-mask); border-radius: 10px; padding: 1.5rem; display: grid; grid-template-columns: minmax(15rem, 1fr) minmax(0, 1.5fr); gap: 1.75rem 2.5rem; }
 .board h1 { font-size: 2rem; }
 .board p { color: var(--on-mask-soft); margin-top: .4rem; }
+.board .on-board { color: var(--on-mask); }
 .board .go { background: var(--gold); border-color: var(--gold); color: #1f1700; font-size: 1.0625rem; font-weight: 700; min-height: 3rem; padding-inline: 1.5rem; }
 .board .go:hover { background: #f0c566; }
 .board .ghost { background: none; border-color: var(--on-mask-soft); color: var(--on-mask); min-height: 3rem; }

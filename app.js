@@ -152,7 +152,7 @@ async function deleteFile(path, message) {
 const APPLICATION_COLUMNS = ["key", "title", "company", "location", "url", "status", "applied_on", "updated_on", "notes"];
 const STATUSES = { saved: "Saved", applied: "Applied", interview: "Interview", offer: "Offer", rejected: "Rejected", hidden: "Not interested" };
 const data = {};
-const ui = { tab: "new", find: "", open: new Set(), sort: {} };
+const ui = { clicked: new Set(JSON.parse(store.get("cp-clicked") || "[]")), tab: "new", find: "", open: new Set(), sort: {} };
 
 async function load() {
   const text = (path) => api(filePath(path), { raw: true, missingOk: true });
@@ -187,6 +187,14 @@ function budget(name) {
   const daily = Math.ceil((ends - now) / 432e5) * cfg.calls_per_run;
   const kept = data.paused ? 0 : Math.min(left, daily);
   return { total, left, kept, spare: left - kept, short: data.paused ? 0 : Math.max(0, daily - left), ends, reported, seen: use.seen, perRun: cfg.calls_per_run };
+}
+
+/** The time of the last daily search, if GitHub is over 3 hours late with it. */
+function missedSearch() {
+  if (data.paused || !data.dash || job) return "";
+  const now = Date.now(), midnight = new Date().setUTCHours(0, 7, 0, 0);
+  const due = Math.max(...[-21, -11, 3, 13].map((h) => midnight + h * 36e5).filter((t) => t <= now));
+  return (data.dash.daily_at || 0) * 1000 < due && now - due > 108e5 ? when(due) : "";
 }
 
 function nextSearch() {
@@ -388,6 +396,8 @@ function board() {
     h("div", {}, h("h1", { id: "status" }, job ? runText() : status),
       h("p", {}, job ? "You can close this page. Results also go to Telegram." : data.dash?.runs?.[0]
         ? `Last search ${when(data.dash.runs[0].at)}: ${plural(data.dash.runs[0].checked, "new job")} checked, ${data.dash.runs[0].sent} sent.` : "No searches recorded yet."),
+      !job && data.dash?.runs?.[0]?.note ? h("p", { class: "small" }, data.dash.runs[0].note) : null,
+      missedSearch() ? h("p", {}, h("span", { class: "flag" }, `The ${missedSearch()} search hasn't run.`), " ", link(`https://github.com/${repo}/actions`, "Check GitHub", "on-board")) : null,
       h("div", { class: "row" },
         h("button", { class: "go", disabled: !!job, onclick: act(async () => {
           if (extra < 1 && !confirm("JSearch has no spare calls, so this search will use the other sources. Search anyway?")) return;
@@ -416,8 +426,11 @@ const runText = () => {
 const drawStatus = () => { const el = $("#status"); if (el && job) el.textContent = runText(); };
 
 function jobsPage() {
-  const jobs = data.dash?.jobs || [], cutoff = data.config.min_score;
+  const jobs = [...(data.dash?.jobs || [])], cutoff = data.config.min_score;
   const statusOf = (j) => applicationOf(j.key)?.status || "";
+  // Applications added by hand, or too old for the job list, still belong in these lists.
+  const known = new Set(jobs.map((j) => j.key));
+  jobs.push(...data.applications.rows.filter((r) => !known.has(r.key)).map((r) => ({ ...r, status: "", outside: true })));
   const lists = {
     new: ["New", (j) => j.status !== "low score" && !statusOf(j)], saved: ["Saved", (j) => statusOf(j) === "saved"],
     applied: ["Applied", (j) => ["applied", "interview", "offer", "rejected"].includes(statusOf(j))],
@@ -429,7 +442,7 @@ function jobsPage() {
   const drawList = () => {
     const find = ui.find.toLowerCase();
     const shown = jobs.filter(lists[ui.tab][1]).filter((j) => !find || [j.title, j.company, j.location, ...(j.matching || []), ...(j.missing || [])].join(" ").toLowerCase().includes(find));
-    if (ui.sort.jobs === "score") shown.sort((a, b) => b.score - a.score);
+    if (ui.sort.jobs === "score") shown.sort((a, b) => (b.score || 0) - (a.score || 0));
     list.replaceChildren(shown.length ? h("ul", { class: "jobs" }, shown.slice(0, ui.max || 40).map(jobRow)) : emptyJobs(find),
       shown.length > (ui.max || 40) ? h("button", { onclick: () => { ui.max = (ui.max || 40) + 40; drawList(); } }, "Show more") : "");
   };
@@ -461,23 +474,32 @@ function jobRow(j) {
   const status = applicationOf(j.key)?.status || "", open = ui.open.has(j.key);
   const pair = (name, ...value) => (value.some(Boolean) ? [h("dt", {}, name), h("dd", {}, value)] : null);
   return h("li", {},
-    h("div", { class: "score", title: "Score out of 100" }, String(j.score)),
+    h("div", { class: "score", title: "Score out of 100" }, j.outside ? "" : String(j.score)),
     h("div", { class: "body" }, h("h3", {}, j.title),
       h("p", { class: "soft" }, [j.company, j.location].filter(Boolean).join(", ")),
       j.reason ? h("p", {}, j.reason) : null,
+      ui.clicked.has(j.key) && (!status || status === "saved") ? h("div", { class: "row" }, h("span", { class: "flag" }, "Did you apply?"),
+        h("button", { onclick: act(async () => { await setStatus(j, "applied"); askApplied(j.key, false); }) }, "Yes"), h("button", { onclick: () => askApplied(j.key, false) }, "Not yet")) : null,
       h("button", { class: "plain small", style: { "margin-left": "-.5rem" }, "aria-expanded": String(open), onclick: () => { open ? ui.open.delete(j.key) : ui.open.add(j.key); ui.redrawJobs(); } }, open ? "Hide details" : "Show details"),
       open ? h("div", { class: "more stack" },
         h("dl", {}, pair("You have", j.matching?.join(", ")), pair("Missing", j.missing?.join(", ")),
           pair("Company", j.about ? j.about + (j.about_from === "ai" ? " (from the AI's general knowledge, not the posting)" : "") : ""),
-          pair("Email", j.emails?.join(", ")), pair("Found", `${day(j.found)} on ${j.source}`)),
-        h("div", { class: "row" }, link(j.company_url, j.company_url_known ? "Company site" : "Find company", "button"),
+          pair("Email", j.emails?.join(", ")), pair("Found", j.outside ? "" : `${day(j.found)} on ${j.source}`), pair("Notes", j.notes)),
+        h("div", { class: "row" }, link(j.company_url || "https://www.google.com/search?q=" + encodeURIComponent(j.company + " company"), j.company_url_known ? "Company site" : "Find company", "button"),
           h("button", { onclick: act(() => trackCompany(j)) }, "Track company"),
           j.has_posting ? h("button", { onclick: () => request("draft", j.key, () => { location.hash = "drafts"; }) }, "Draft email") : null)) : null),
-    h("div", { class: "acts" }, link(j.url, "Apply", "button main", () => { if (!status || status === "saved") toast("Applied?", "", h("button", { onclick: act(() => setStatus(j, "applied")) }, "Yes, mark it")); }),
+    h("div", { class: "acts" }, link(j.url, "Apply", "button main", () => { if (!status || status === "saved") askApplied(j.key, true); }),
       ["applied", "interview", "offer", "rejected"].includes(status) ? statusPicker(j, status) : [
         h("button", { onclick: act(() => setStatus(j, "applied")) }, "I applied"),
         h("button", { onclick: act(() => setStatus(j, status === "saved" ? "" : "saved")) }, status === "saved" ? "Unsave" : "Save"),
         h("button", { class: "plain", onclick: act(() => setStatus(j, status === "hidden" ? "" : "hidden")) }, status === "hidden" ? "Bring back" : "Not interested")]));
+}
+
+/** After Apply opens the posting, the job keeps asking until it's answered. */
+function askApplied(key, ask) {
+  ui.clicked[ask ? "add" : "delete"](key);
+  store.set("cp-clicked", JSON.stringify([...ui.clicked].slice(-50)), true);
+  ui.redrawJobs?.();
 }
 
 function statusPicker(item, status) {
@@ -537,14 +559,18 @@ function grid({ path, table, id, columns: shape, blank, addText, onSaved }) {
 const label = (c) => ({ url: "Link", careers_url: "Careers page", watch: "Search for it" }[c] || (c[0].toUpperCase() + c.slice(1)).replace(/_/g, " "));
 
 function applicationsPage() {
-  const rows = data.applications.rows, active = rows.filter((r) => r.status === "applied" && r.applied_on);
+  const everything = data.applications.rows, saved = everything.filter((r) => r.status === "saved");
+  const rows = everything.filter((r) => !["saved", "hidden"].includes(r.status)), active = rows.filter((r) => r.status === "applied" && r.applied_on);
   const due = active.filter((r) => daysSince(r.updated_on || r.applied_on) >= 7);
   return [h("div", { class: "stack" }, h("h1", {}, "Applications"), h("p", { class: "soft" }, "Change the status as you hear back. You can also add jobs you found elsewhere.")),
     due.length ? h("section", { class: "sheet stack" }, h("h2", {}, "Time to follow up"),
       h("ul", { class: "jobs" }, due.map((r) => h("li", {}, h("span", { class: "flag" }, `${daysSince(r.updated_on || r.applied_on)} days`), h("div", {}, h("h3", {}, r.title), h("p", { class: "soft" }, r.company)),
         h("div", { class: "acts" }, link(r.url, "Open posting", "button"), h("button", { onclick: act(() => setStatus(r, "applied")) }, "I followed up")))))) : null,
     rows.length ? null : h("p", {}, "No applications yet. Press I applied on a job, or add one below."),
-    grid({ path: "applications.csv", table: data.applications, id: "key", addText: "Add an application", onSaved: (t) => { data.applications = t; },
+    saved.length ? h("section", { class: "sheet stack" }, h("h2", {}, "Saved, not applied yet"),
+      h("ul", { class: "jobs" }, saved.map((r) => h("li", {}, h("span"), h("div", {}, h("h3", {}, r.title), h("p", { class: "soft" }, r.company)),
+        h("div", { class: "acts" }, link(r.url, "Open posting", "button"), h("button", { onclick: act(() => setStatus(r, "applied")) }, "I applied")))))) : null,
+    grid({ path: "applications.csv", table: { columns: data.applications.columns, rows }, id: "key", addText: "Add an application", onSaved: (t) => { data.applications = t; },
       blank: { must: "title", row: () => ({ key: "own-" + crypto.randomUUID().slice(0, 13), status: "applied", applied_on: today(), updated_on: today() }) },
       columns: { key: { hide: true }, status: { options: STATUSES, size: "short" }, applied_on: { type: "date", size: "short" }, updated_on: { type: "date", size: "short" }, title: { size: "long" }, url: { size: "long" }, notes: { size: "long" } } })];
 }
@@ -661,8 +687,8 @@ function limitsPage() {
         row("GitHub Actions", minutes, minutesLeft, "Estimated from this month's runs in this repository. Free accounts get 2,000 minutes a month for private repositories.")))),
       j.short ? h("p", { class: "flag" }, `JSearch is about ${plural(j.short, "call")} short until ${day(j.ends)}. Lower "JSearch calls per search" in Settings to spread them out.`) : null),
     h("section", { class: "sheet" }, columns([...perDay].map(([d, v], i) => ({ name: day(d), label: i % 3 === 1 ? day(d) : "", value: v })), { title: "Alerts sent in the last 14 days", unit: "alert" })),
-    data.dash?.runs?.length ? h("section", { class: "stack" }, h("h2", {}, "Recent searches"), h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", { class: "num" }, "New jobs checked"), h("th", { class: "num" }, "Alerts sent"), h("th", {}, "Couldn't reach"))),
-      h("tbody", {}, data.dash.runs.slice(0, 15).map((r) => h("tr", {}, h("td", {}, when(r.at)), h("td", { class: "num" }, String(r.checked)), h("td", { class: "num" }, String(r.sent)), h("td", {}, r.failed || "")))))) ) : null];
+    data.dash?.runs?.length ? h("section", { class: "stack" }, h("h2", {}, "Recent searches"), h("div", { class: "scroll" }, h("table", {}, h("thead", {}, h("tr", {}, h("th", {}, "When"), h("th", { class: "num" }, "New jobs checked"), h("th", { class: "num" }, "Alerts sent"), h("th", {}, "Couldn't reach"), h("th", {}, "What happened"))),
+      h("tbody", {}, data.dash.runs.slice(0, 15).map((r) => h("tr", {}, h("td", {}, when(r.at)), h("td", { class: "num" }, String(r.checked)), h("td", { class: "num" }, String(r.sent)), h("td", {}, r.failed || ""), h("td", { class: "wrap soft" }, r.note || "")))))) ) : null];
 }
 
 async function actionMinutes() {
